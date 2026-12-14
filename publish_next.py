@@ -1,12 +1,19 @@
 """
-Publie un GROUPE de vignettes consécutives (une ligne complète de la
-fresque) sur Instagram via l'API Graph, en lisant/mettant à jour un
-fichier d'état local (state.json) pour savoir où on en est.
+Publie la suite de la fresque sur Instagram via l'API Graph, en lisant/mettant
+à jour un fichier d'état local (state.json) pour savoir où on en est.
 
-Conçu pour être appelé par un workflow GitHub Actions programmé
-3 fois par jour — chaque exécution publie POSTS_PER_RUN vignettes
-(3 par défaut = 1 ligne de la fresque), espacées d'une pause
-aléatoire pour ne pas ressembler à une rafale mécanique.
+Conçu pour être appelé par un workflow GitHub Actions programmé 3 fois par
+jour. Chaque exécution publie les vignettes qui manquent pour COMPLÉTER LA
+LIGNE EN COURS (3 si on est au début d'une ligne, 1 ou 2 si une ligne a été
+interrompue lors d'un run précédent) : la fresque reste ainsi toujours
+alignée sur des lignes de 3.
+
+Pour éviter de laisser une ligne incomplète, le run fonctionne en deux phases :
+  1. PRÉPARATION : création et vérification des containers de toutes les
+     vignettes du groupe. Rien n'est visible sur Instagram à ce stade ; si
+     quelque chose échoue ici, aucune vignette n'est publiée.
+  2. PUBLICATION : les vignettes sont publiées dans l'ordre, avec une pause
+     aléatoire entre chacune.
 
 Variables d'environnement attendues (fournies en secrets GitHub) :
   - IG_USER_ID       : l'ID du compte Instagram Business (the_fugu_guest_house)
@@ -30,7 +37,7 @@ STATE_FILE = "state.json"
 CAPTIONS_FILE = "captions.txt"  # une phrase par ligne, cycle une fois épuisé
 BRANCH = "main"
 
-POSTS_PER_RUN = 3   # 1 ligne de la fresque (3 colonnes) par déclenchement
+ROW_SIZE = 3   # nombre de vignettes par ligne de la fresque (3 colonnes)
 
 # Jitter aléatoire avant la 1ère publication du groupe, pour ne pas
 # publier pile à l'heure cron (0 à 15 minutes).
@@ -88,35 +95,53 @@ def _raise_with_detail(resp: requests.Response):
     resp.raise_for_status()
 
 
-def create_media_container(ig_user_id: str, access_token: str, image_url: str, caption: str, retries: int = 3) -> str:
-    """Crée le container. GitHub (raw.githubusercontent.com) peut avoir un
-    léger délai de propagation juste après un gros push — Meta échoue
-    alors à récupérer l'image (code 9004 / subcode 2207052) même si le
-    fichier est en réalité valide. On réessaie avant d'abandonner."""
+def create_media_container(ig_user_id: str, access_token: str, image_url: str, caption: str, retries: int = 4) -> str:
+    """Crée le container. On réessaie (backoff croissant) sur les aléas
+    passagers :
+      - Meta n'arrive pas à récupérer l'image (subcode 2207052), par exemple
+        juste après un gros push vers GitHub ;
+      - erreur serveur côté Meta (HTTP 5xx, ou code 1 / 2 "unknown error" /
+        "service temporarily unavailable") ;
+      - coupure réseau ou timeout.
+    Créer un container deux fois est sans risque : rien n'est publié tant que
+    media_publish n'est pas appelé."""
     backoff = 20
     for attempt in range(1, retries + 1):
-        resp = requests.post(
-            f"{GRAPH_API_BASE}/{ig_user_id}/media",
-            data={
-                "image_url": image_url,
-                "caption": caption,
-                "access_token": access_token,
-            },
-            timeout=30,
-        )
+        try:
+            resp = requests.post(
+                f"{GRAPH_API_BASE}/{ig_user_id}/media",
+                data={
+                    "image_url": image_url,
+                    "caption": caption,
+                    "access_token": access_token,
+                },
+                timeout=30,
+            )
+        except requests.exceptions.RequestException as e:
+            if attempt < retries:
+                print(f"Erreur réseau ({e}) (tentative {attempt}/{retries}), nouvel essai dans {backoff}s...")
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+            raise
+
         if resp.ok:
             return resp.json()["id"]
 
-        body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-        subcode = body.get("error", {}).get("error_subcode")
-        fetch_failed = subcode == 2207052  # "Media download has failed"
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        error = body.get("error", {})
+        fetch_failed = error.get("error_subcode") == 2207052   # "Media download has failed"
+        server_error = resp.status_code >= 500 or error.get("code") in (1, 2)
 
         print(f"--- Réponse d'erreur brute de Meta ({resp.status_code}) ---")
         print(resp.text)
         print("---------------------------------------------------------")
 
-        if fetch_failed and attempt < retries:
-            print(f"Échec de récupération de l'image par Meta (tentative {attempt}/{retries}), nouvel essai dans {backoff}s...")
+        if (fetch_failed or server_error) and attempt < retries:
+            print(f"Aléa côté Meta (tentative {attempt}/{retries}), nouvel essai dans {backoff}s...")
             time.sleep(backoff)
             backoff *= 2
             continue
@@ -147,7 +172,7 @@ def wait_until_ready(creation_id: str, access_token: str, timeout_seconds: int =
     raise TimeoutError(f"Le container {creation_id} n'est pas prêt après {timeout_seconds}s.")
 
 
-def publish_container(ig_user_id: str, access_token: str, creation_id: str, retries: int = 4) -> str:
+def publish_container(ig_user_id: str, access_token: str, creation_id: str, retries: int = 6) -> str:
     """Publie le container. Meta renvoie parfois "media is not ready"
     (subcode 2207027) même après un status_code FINISHED — un aléa
     transitoire côté serveur. On réessaie avec un backoff croissant
@@ -182,56 +207,76 @@ def publish_container(ig_user_id: str, access_token: str, creation_id: str, retr
         resp.raise_for_status()  # épuise les tentatives ou erreur non transitoire -> on lève
 
 
-def publish_one(ig_user_id: str, access_token: str, index: int) -> str:
+def prepare_tile(ig_user_id: str, access_token: str, index: int) -> str:
+    """Phase 1 : crée le container de la vignette et attend qu'il soit prêt.
+    Rien n'est publié ni visible sur Instagram à ce stade."""
     image_url = get_image_url(index)
     caption = get_caption(index)
 
-    print(f"Création du container pour {image_url} ...")
+    print(f"[{index}/{TOTAL_TILES}] Création du container pour {image_url} ...")
     creation_id = create_media_container(ig_user_id, access_token, image_url, caption)
 
-    print("Attente que le container soit prêt...")
+    print(f"[{index}/{TOTAL_TILES}] Attente que le container soit prêt...")
     wait_until_ready(creation_id, access_token)
-
-    print("Publication...")
-    media_id = publish_container(ig_user_id, access_token, creation_id)
-    print(f"✓ Vignette {index}/{TOTAL_TILES} publiée avec succès (media id: {media_id}).")
-    return media_id
+    return creation_id
 
 
 def main():
     ig_user_id = os.environ["IG_USER_ID"]
     access_token = os.environ["IG_ACCESS_TOKEN"]
 
-    had_failure = False
+    state = load_state()
+    index = state["next_index"]
 
-    for i in range(POSTS_PER_RUN):
-        state = load_state()
-        index = state["next_index"]
+    if index > TOTAL_TILES:
+        print(f"Toutes les {TOTAL_TILES} vignettes ont déjà été publiées. Rien à faire.")
+        return
 
-        if index > TOTAL_TILES:
-            print(f"Toutes les {TOTAL_TILES} vignettes ont déjà été publiées. Rien à faire.")
-            break
+    # On ne publie que jusqu'à la fin de la ligne en cours : 3 vignettes si on
+    # est au début d'une ligne, 1 ou 2 si une ligne a été interrompue.
+    position_in_row = (index - 1) % ROW_SIZE
+    count = min(ROW_SIZE - position_in_row, TOTAL_TILES - index + 1)
+    batch = list(range(index, index + count))
 
-        if i == 0:
-            wait_seconds = random.randint(0, MAX_JITTER_SECONDS)
-            print(f"Attente de {wait_seconds}s (jitter de début de groupe)...")
-        else:
-            wait_seconds = random.randint(MIN_GAP_SECONDS, MAX_GAP_SECONDS)
-            print(f"Pause de {wait_seconds}s avant la prochaine vignette du groupe ({i+1}/{POSTS_PER_RUN})...")
-        time.sleep(wait_seconds)
+    print(f"Groupe de {count} vignette(s) : {batch[0]} à {batch[-1]}.")
+    if position_in_row != 0:
+        print(f"(une ligne avait été interrompue : on la termine, il manque {count} vignette(s))")
+
+    jitter = random.randint(0, MAX_JITTER_SECONDS)
+    print(f"Attente de {jitter}s (jitter de début de groupe)...")
+    time.sleep(jitter)
+
+    # ---- Phase 1 : préparation de tous les containers (rien n'est publié) ----
+    prepared = []
+    for idx in batch:
+        try:
+            creation_id = prepare_tile(ig_user_id, access_token, idx)
+        except Exception as e:
+            print(f"✗ Échec de la préparation de la vignette {idx}/{TOTAL_TILES} : {e}", file=sys.stderr)
+            print("Aucune vignette n'a été publiée pendant ce run : rien n'a changé sur Instagram.")
+            sys.exit(1)
+        prepared.append((idx, creation_id))
+
+    # ---- Phase 2 : publication dans l'ordre, avec pause aléatoire entre chaque ----
+    for k, (idx, creation_id) in enumerate(prepared):
+        if k > 0:
+            pause = random.randint(MIN_GAP_SECONDS, MAX_GAP_SECONDS)
+            print(f"Pause de {pause}s avant la vignette suivante ({k + 1}/{len(prepared)})...")
+            time.sleep(pause)
 
         try:
-            publish_one(ig_user_id, access_token, index)
+            print(f"[{idx}/{TOTAL_TILES}] Publication...")
+            media_id = publish_container(ig_user_id, access_token, creation_id)
         except Exception as e:
-            print(f"✗ Échec sur la vignette {index}/{TOTAL_TILES} : {e}", file=sys.stderr)
-            had_failure = True
-            break  # on arrête le groupe ici, mais on garde la progression déjà sauvegardée
+            print(f"✗ Échec de la publication de la vignette {idx}/{TOTAL_TILES} : {e}", file=sys.stderr)
+            if k > 0:
+                print(f"⚠ Ligne incomplète : {k} vignette(s) publiée(s) sur {len(prepared)}. "
+                      f"Le prochain run terminera la ligne en repartant à la vignette {idx}.", file=sys.stderr)
+            sys.exit(1)
 
-        state["next_index"] = index + 1
+        print(f"✓ Vignette {idx}/{TOTAL_TILES} publiée avec succès (media id: {media_id}).")
+        state["next_index"] = idx + 1
         save_state(state)
-
-    if had_failure:
-        sys.exit(1)
 
 
 if __name__ == "__main__":
